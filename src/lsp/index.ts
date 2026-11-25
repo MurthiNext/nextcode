@@ -4,8 +4,8 @@ import { isAbsolute, resolve } from "node:path"
 import { editsFromTool, isEditTool } from "./changes"
 import config from "./config/lsp.json"
 import { formatFile, relativeLabel } from "./format"
-import { LspManager } from "./manager"
-import { familyFor } from "./servers"
+import { sharedLspManager } from "./manager"
+import { familyFor, workspaceRoot, type LspScope } from "./project"
 import { assertInstallAllowed, registerLspTool } from "./tool"
 import { pathKey } from "./uri"
 
@@ -35,7 +35,8 @@ export function lspOptions(options: Readonly<Record<string, unknown>>): LspOptio
 }
 
 export async function registerLsp(context: Plugin.Context, options: LspOptions): Promise<() => Promise<void>> {
-    const manager = new LspManager()
+    const manager = sharedLspManager()
+    const controller = new AbortController()
     const sessions = new Map<string, SessionState>()
     const prepared = new Map<string, string[]>()
     const state = (sessionID: string): SessionState => {
@@ -46,8 +47,20 @@ export async function registerLsp(context: Plugin.Context, options: LspOptions):
         if (sessions.size > 64) sessions.delete(sessions.keys().next().value!)
         return created
     }
-    const directoryOf = async (sessionID: string): Promise<string> => (await context.session.get({ sessionID })).location.directory
+    const scopeOf = async (sessionID: string): Promise<LspScope> => {
+        const session = await context.session.get({ sessionID })
+        const { directory } = session.location
+        const project = context.location.project
+        const checkout = session.projectID === project.id && project.id !== "global" ? project.directory : undefined
+        return { directory, workspace: await workspaceRoot(directory, checkout) }
+    }
     const absolute = (directory: string) => (path: string) => isAbsolute(path) ? path : resolve(directory, path)
+
+    const prompt = await context.session.hook("prompt", ({ sessionID }) => {
+        void scopeOf(sessionID).then((scope) => {
+            if (!controller.signal.aborted) return manager.warmProject(scope.workspace)
+        }).catch(() => undefined)
+    })
 
     const before = await context.tool.hook("execute.before", (event) => {
         if (!isEditTool(event.tool)) return
@@ -55,9 +68,8 @@ export async function registerLsp(context: Plugin.Context, options: LspOptions):
         if (!paths.length) return
         prepared.set(event.id, paths)
         if (prepared.size > 256) prepared.delete(prepared.keys().next().value!)
-        void directoryOf(event.sessionID).then((directory) => {
-            const supported = paths.map(absolute(directory)).filter((path) => familyFor(path))
-            if (supported.length) void manager.warm(supported, { directory, ceiling: directory }).catch(() => undefined)
+        void scopeOf(event.sessionID).then((scope) => {
+            if (!controller.signal.aborted) return manager.warm(paths.map(absolute(scope.directory)), scope)
         }).catch(() => undefined)
     })
 
@@ -68,14 +80,16 @@ export async function registerLsp(context: Plugin.Context, options: LspOptions):
         const { paths } = editsFromTool(event.tool, event.input, event.result?.output)
         const targets = paths.length ? paths : earlier ?? []
         if (!targets.length) return
-        const directory = await directoryOf(event.sessionID).catch(() => undefined)
-        if (!directory) return
+        const scope = await scopeOf(event.sessionID).catch(() => undefined)
+        if (!scope) return
+        const { directory } = scope
         const supported = targets.map(absolute(directory)).filter((path) => familyFor(path))
         if (!supported.length) return
         const session = state(event.sessionID)
         for (const path of supported) session.paths.add(path)
-        const allowed = options.install && await assertInstallAllowed(context, event, supported, directory).catch(() => false)
-        const result = await manager.diagnose({ paths: supported, directory, ceiling: directory, wait: 1500, startup: 1200, install: allowed })
+        const reason = options.install ? await manager.requiresInstall(supported, scope).catch(() => undefined) : undefined
+        const allowed = reason ? await assertInstallAllowed(context, event, reason) : false
+        const result = await manager.diagnose({ paths: supported, scope, wait: 1500, startup: 1200, install: allowed })
         const blocks: string[] = []
         const cleared: string[] = []
         const fresh: string[] = []
@@ -118,15 +132,15 @@ export async function registerLsp(context: Plugin.Context, options: LspOptions):
         const paths = entries.filter(([, since]) => Date.now() - since < 5 * 60 * 1000).map(([path]) => path)
         let body = ""
         if (paths.length) {
-            const directory = await directoryOf(event.sessionID).catch(() => undefined)
-            if (directory) {
-                const result = await manager.diagnose({ paths, directory, ceiling: directory, wait: 1500, startup: 600, install: false })
+            const scope = await scopeOf(event.sessionID).catch(() => undefined)
+            if (scope) {
+                const result = await manager.diagnose({ paths, scope, wait: 1500, startup: 600, install: false })
                 const blocks: string[] = []
                 for (const file of result.files) {
                     if (file.phase !== "pending") session?.stale.delete(file.path)
                     if (file.phase === "pending") continue
                     const text = await readFile(file.path, "utf8").catch(() => undefined)
-                    const block = formatFile(file, { root: directory, warnings: options.warnings, text })
+                    const block = formatFile(file, { root: scope.directory, warnings: options.warnings, text })
                     if (block) blocks.push(block)
                 }
                 if (blocks.length) body = `# lsp follow-up\n${blocks.join("\n")}`
@@ -137,7 +151,7 @@ export async function registerLsp(context: Plugin.Context, options: LspOptions):
 
     const tool = await registerLspTool(context, {
         manager,
-        directory: directoryOf,
+        scope: scopeOf,
         tracked: (sessionID) => [...(sessions.get(sessionID)?.paths ?? [])],
         track: (sessionID, trackedDirectory, paths) => {
             const session = state(sessionID)
@@ -146,7 +160,6 @@ export async function registerLsp(context: Plugin.Context, options: LspOptions):
         install: options.install,
     })
 
-    const controller = new AbortController()
     void (async () => {
         try {
             for await (const event of context.event.subscribe({ signal: controller.signal })) {
@@ -165,8 +178,7 @@ export async function registerLsp(context: Plugin.Context, options: LspOptions):
 
     return async () => {
         controller.abort()
-        await Promise.allSettled([before.dispose(), after.dispose(), guidance.dispose(), tool])
-        await manager.dispose()
+        await Promise.allSettled([prompt.dispose(), before.dispose(), after.dispose(), guidance.dispose(), tool()])
     }
 }
 

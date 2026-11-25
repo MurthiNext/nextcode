@@ -5,8 +5,8 @@ import { Error as ToolError } from "@opencode/plugin/promise/tool"
 import config from "./config/lsp.json"
 import { cacheRoot } from "./installer"
 import { formatFile, relativeLabel } from "./format"
-import { LspManager } from "./manager"
-import { familyFor, projectRoot, resolveServer } from "./servers"
+import type { LspManager } from "./manager"
+import type { LspScope } from "./project"
 import { LspError, LIMITS } from "./types"
 import { codePointColumn } from "./uri"
 
@@ -40,7 +40,7 @@ export const outputSchema = {
 
 export interface LspToolOptions {
     readonly manager: LspManager
-    readonly directory: (sessionID: string) => Promise<string>
+    readonly scope: (sessionID: string) => Promise<LspScope>
     readonly tracked: (sessionID: string) => string[]
     readonly track: (sessionID: string, directory: string, paths: readonly string[]) => void
     readonly install: boolean
@@ -56,11 +56,12 @@ export class LspTool {
     }): Promise<Record<string, unknown>> {
         const input = this.parse(value)
         execution.signal.throwIfAborted()
+        const scope = await this.options.scope(execution.sessionID)
         if (input.action === "status") {
             return {
                 action: "status",
                 cache: cacheRoot(),
-                projects: this.options.manager.status().map((project) => ({
+                projects: this.options.manager.status(scope.workspace).map((project) => ({
                     root: project.root,
                     family: project.family,
                     server: project.server ?? null,
@@ -70,20 +71,19 @@ export class LspTool {
                 })),
             }
         }
-        const directory = await this.options.directory(execution.sessionID)
+        const { directory } = scope
         const requested = input.paths ?? this.options.tracked(execution.sessionID)
         const paths = requested.map((path) => isAbsolute(path) ? path : resolve(directory, path))
         if (!paths.length) throw new LspError("NO_FILES", "No files to check. Pass paths or edit a supported file first; unsupported extensions are reported per file as unavailable.")
         await execution.permission("read", paths)
         this.options.track(execution.sessionID, directory, requested)
-        const reason = await requiresInstall(paths, directory)
+        const reason = this.options.install ? await this.options.manager.requiresInstall(paths, scope) : undefined
         if (reason) await execution.permission("edit", [cacheRoot()])
         const result = await this.options.manager.diagnose({
             paths,
-            directory,
-            ceiling: directory,
+            scope,
             wait: input.wait ?? 5000,
-            install: this.options.install,
+            install: Boolean(reason),
         })
         execution.signal.throwIfAborted()
         const blocks: string[] = []
@@ -169,28 +169,11 @@ export async function registerLspTool(context: Plugin.Context, options: LspToolO
     return () => registration.dispose()
 }
 
-export async function requiresInstall(paths: readonly string[], directory: string): Promise<string | undefined> {
-    for (const path of paths) {
-        const family = familyFor(path)
-        if (!family) continue
-        const root = await projectRoot(path, family, directory)
-        try {
-            await resolveServer(family, root, { install: false })
-        } catch (error) {
-            if (error instanceof LspError && error.code === "MISSING_SERVER") return error.message
-        }
-    }
-    return undefined
-}
-
 export async function assertInstallAllowed(
     context: Plugin.Context,
     event: { sessionID: string; agent: string; messageID: string; id: string },
-    paths: readonly string[],
-    directory: string,
+    reason: string,
 ): Promise<boolean> {
-    const reason = await requiresInstall(paths, directory)
-    if (!reason) return true
     try {
         await context.permission.assert({
             sessionID: event.sessionID,

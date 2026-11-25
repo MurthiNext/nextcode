@@ -26,18 +26,20 @@ export class JsonRpc {
     private nextID = 1
     private readonly pending = new Map<number, Pending>()
     private closed = false
-    private readonly onExit: () => void
 
     constructor(
         input: Readable,
         private readonly output: Writable,
         private readonly handlers: RpcHandlers,
-        onExit: () => void,
     ) {
-        this.onExit = onExit
         input.on("data", (chunk: Buffer) => this.receive(chunk))
         input.on("error", () => this.fail(new LspError("TRANSPORT", "Language server stream failed.")))
         input.on("close", () => this.fail(new LspError("EXIT", "Language server stream closed.")))
+        output.on("error", () => this.fail(new LspError("TRANSPORT", "Language server stream failed.")))
+    }
+
+    get disconnected(): boolean {
+        return this.closed
     }
 
     request<T = unknown>(method: string, params: unknown, timeout: number = LIMITS.request): Promise<T> {
@@ -70,15 +72,16 @@ export class JsonRpc {
             pending.reject(error)
         }
         this.pending.clear()
-        this.onExit()
     }
 
     private write(message: object): void {
+        if (this.closed) return
         const body = JSON.stringify(message)
         this.output.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`)
     }
 
     private receive(chunk: Buffer): void {
+        if (this.closed) return
         this.buffer = this.buffer.length ? Buffer.concat([this.buffer as Buffer, chunk as Buffer]) as Buffer : chunk
         for (;;) {
             const headerEnd = this.buffer.indexOf("\r\n\r\n")

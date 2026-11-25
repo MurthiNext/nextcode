@@ -1,6 +1,5 @@
 import { readdir } from "node:fs/promises"
-import { dirname, extname, join } from "node:path"
-import { languages, type Language } from "../ast/scope"
+import { dirname, join } from "node:path"
 import config from "./config/lsp.json"
 import type { ServerSpec } from "./client"
 import { fileExists } from "./fs"
@@ -9,51 +8,16 @@ import {
     resolveJava, resolveNode, resolvePython, serverDirectory,
 } from "./installer"
 import { LspError } from "./types"
+import type { Family } from "./project"
 import { workspaceDirectory } from "./workspace"
 
 const WINDOWS = process.platform === "win32"
-
-export type Family = "python" | "javascript" | "java" | "c"
-
-const FAMILY_BY_LANGUAGE: Partial<Record<Language, Family>> = {
-    python: "python",
-    java: "java",
-    typescript: "javascript",
-    tsx: "javascript",
-    javascript: "javascript",
-    jsx: "javascript",
-    c: "c",
-    cpp: "c",
-}
-
-const MARKERS: Record<Family, readonly string[]> = {
-    python: ["pyrightconfig.json", "pyproject.toml", "setup.cfg", "setup.py"],
-    javascript: ["tsconfig.json", "jsconfig.json", "package.json"],
-    java: ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"],
-    c: ["compile_commands.json", "compile_flags.txt", "CMakeLists.txt", "Makefile", "makefile", "meson.build", "BUILD.bazel", "WORKSPACE"],
-}
 
 const VENV_PYTHON = ["Scripts/python.exe", "bin/python", "Scripts/python3.exe", "bin/python3"]
 
 export interface ResolvedServer {
     readonly name: string
     readonly spec: ServerSpec
-}
-
-export function familyFor(path: string): Family | undefined {
-    const extension = extname(path).toLowerCase()
-    const language = (Object.keys(languages) as Language[]).find((name) => languages[name].extensions.includes(extension))
-    return language ? FAMILY_BY_LANGUAGE[language] : undefined
-}
-
-export async function projectRoot(path: string, family: Family, ceiling: string): Promise<string> {
-    const stop = dirname(ceiling)
-    for (let current = dirname(path);; current = dirname(current)) {
-        for (const marker of MARKERS[family]) {
-            if (await fileExists(join(current, marker))) return current
-        }
-        if (current === ceiling || current === stop || dirname(current) === current) return ceiling
-    }
 }
 
 export async function resolveServer(family: Family, root: string, options: { install: boolean }): Promise<ResolvedServer> {
@@ -158,7 +122,6 @@ async function clangdServer(root: string, options: { install: boolean }): Promis
     const configured = process.env.OPENCODE_LSP_CLANGD
     const local = configured && await fileExists(configured) ? configured : undefined
     const system = local ? undefined : await findOnPath("clangd")
-    const database = await fileExists(join(root, "compile_commands.json")) || await fileExists(join(root, "compile_flags.txt"))
     return {
         name: local ? "clangd · configured" : system ? "clangd · system" : `clangd ${config.c.clangd.version}`,
         spec: {
@@ -169,7 +132,6 @@ async function clangdServer(root: string, options: { install: boolean }): Promis
                 "--clang-tidy=false",
                 "--header-insertion=never",
                 "--pch-storage=memory",
-                ...(database ? [`--compile-commands-dir=${root}`] : []),
             ],
             cwd: root,
             pull: false,

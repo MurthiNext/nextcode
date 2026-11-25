@@ -54,9 +54,8 @@ export class LspClient {
     private readonly progress = new Map<string, string>()
     private readonly progressAt = new Map<string, number>()
     private pullQueue: Promise<unknown> = Promise.resolve()
-    private stopped = false
     private exited = false
-    private exitedPromise: Promise<void>
+    private stopping?: Promise<void>
 
     private constructor(
         private readonly child: ChildProcessByStdio<Writable, Readable, Readable>,
@@ -65,11 +64,9 @@ export class LspClient {
         readonly root: string,
         readonly positionEncoding: string,
         private pullSupported: boolean,
-        exited: Promise<void>,
+        private readonly exitedPromise: Promise<void>,
     ) {
-        this.exitedPromise = exited
-        child.once("exit", () => this.markExited())
-        child.once("error", () => this.markExited())
+        void exitedPromise.then(() => this.markExited())
         child.stderr.on("data", (chunk: Buffer) => {
             if (this.stderr.length >= 200) return
             const text = chunk.toString("utf8").trim()
@@ -78,7 +75,7 @@ export class LspClient {
     }
 
     get crashed(): boolean {
-        return this.exited && !this.stopped
+        return this.exited || this.rpc.disconnected
     }
 
     static async start(spec: ServerSpec, root: string): Promise<LspClient> {
@@ -89,13 +86,15 @@ export class LspClient {
             windowsHide: true,
             shell: false,
         })
-        let resolveExit!: () => void
-        const exited = new Promise<void>((resolve) => { resolveExit = resolve })
+        const exited = new Promise<void>((resolve) => {
+            child.once("exit", () => resolve())
+            child.once("error", () => { if (child.pid === undefined) resolve() })
+        })
         let client: LspClient | undefined
         const rpc = new JsonRpc(child.stdout, child.stdin, {
             request: (method, params) => client?.handleRequest(method, params) ?? null,
             notify: (method, params) => client?.handleNotify(method, params),
-        }, () => resolveExit())
+        })
         try {
             await new Promise<void>((resolve, reject) => {
                 child.once("spawn", resolve)
@@ -152,25 +151,31 @@ export class LspClient {
             return client
         } catch (error) {
             rpc.dispose("Language server initialization failed.")
-            child.kill()
+            child.kill("SIGKILL")
+            await exited
             throw error instanceof LspError ? error : new LspError("INITIALIZE", error instanceof Error ? error.message : String(error))
         }
     }
 
-    async stop(): Promise<void> {
-        if (this.stopped) return
-        this.stopped = true
+    stop(): Promise<void> {
+        return this.stopping ??= this.shutdown()
+    }
+
+    private async shutdown(): Promise<void> {
+        if (this.exited) return
         try {
             await this.rpc.request("shutdown", null, 2000)
             this.rpc.notify("exit", null)
         } catch {
-            // Server already gone or refusing to shut down; kill it below.
+            this.child.kill("SIGKILL")
         }
         this.rpc.dispose("Language server stopped.")
-        const timer = setTimeout(() => this.child.kill(), 1500)
-        await Promise.race([this.exitedPromise, new Promise((resolve) => setTimeout(resolve, 1500))])
-        clearTimeout(timer)
-        this.child.kill()
+        const timer = setTimeout(() => this.child.kill("SIGKILL"), 1500)
+        try {
+            await this.exitedPromise
+        } finally {
+            clearTimeout(timer)
+        }
     }
 
     sync(path: string, text: string): Promise<DocumentState> {
